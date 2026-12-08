@@ -1,9 +1,9 @@
 import torch
+import transformers.models.mistral.modeling_mistral
 
-from transformers.models.mistral import modeling_mistral as _modeling_mistral
+import experiments.hugging_face._transformers
 
 from frontiersplit.models import interface as fs_interface
-from frontiersplit.models.experiments.hugging_face import _transformers as fs_transformers
 
 
 def LoadModel(
@@ -14,8 +14,8 @@ def LoadModel(
     device: torch.device,
     attention: str
 ) -> fs_interface.Model:
-    return fs_transformers.LoadModel(
-        model_class=_modeling_mistral.MistralForCausalLM,
+    return experiments.hugging_face._transformers.LoadModel(
+        model_class=transformers.models.mistral.modeling_mistral.MistralForCausalLM,
         checkpoint=checkpoint,
         revision=revision,
         dtype=dtype,

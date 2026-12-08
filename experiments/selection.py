@@ -1,11 +1,11 @@
 import enum
 import torch
 
+from experiments.baseline import mistral as fs_baseline_mistral
+from experiments.baseline import mixtral as fs_baseline_mixtral
+from experiments.hugging_face import mistral as fs_hugging_face_mistral
+from experiments.hugging_face import mixtral as fs_hugging_face_mixtral
 from frontiersplit.models import interface as fs_interface
-from frontiersplit.models.experiments.baseline import mistral as fs_baseline_mistral
-from frontiersplit.models.experiments.baseline import mixtral as fs_baseline_mixtral
-from frontiersplit.models.experiments.hugging_face import mistral as fs_hugging_face_mistral
-from frontiersplit.models.experiments.hugging_face import mixtral as fs_hugging_face_mixtral
 
 
 class ExperimentName(enum.StrEnum):

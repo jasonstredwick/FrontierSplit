@@ -5,8 +5,8 @@ import tempfile
 import torch
 import transformers
 
+from experiments import selection as fs_selection
 from frontiersplit.models import interface as fs_interface
-from frontiersplit.models import selection as fs_selection
 from frontiersplit.runners import local as fs_local
 
 

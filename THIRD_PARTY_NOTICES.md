@@ -47,8 +47,8 @@ The local baseline adapts model code from Hugging Face Transformers `5.20.2`:
 
 | FrontierSplit file | Upstream source path |
 | --- | --- |
-| `frontiersplit/models/experiments/baseline/mistral.py` | `src/transformers/models/mistral/modeling_mistral.py` |
-| `frontiersplit/models/experiments/baseline/mixtral.py` | `src/transformers/models/mixtral/modeling_mixtral.py` |
+| `experiments/baseline/mistral.py` | `src/transformers/models/mistral/modeling_mistral.py` |
+| `experiments/baseline/mixtral.py` | `src/transformers/models/mixtral/modeling_mixtral.py` |
 
 - Project: [Hugging Face Transformers](https://github.com/huggingface/transformers)
 - License: Apache License 2.0 (included in [LICENSE](LICENSE))

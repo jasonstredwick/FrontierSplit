@@ -12,7 +12,7 @@ these experiments.
 ## Model interface
 
 The public interface consists of `Model` and `TensorSpec` in `frontiersplit.models.interface` and `GetModel`, `GetModelExperiment`,
-`ModelName`, and `ExperimentName` in `frontiersplit.models.selection`. All other code under `models/` is internal.
+`ModelName`, and `ExperimentName` in `experiments.selection`. All other code under `models/` is internal.
 Package `__init__.py` files are empty.
 
 `GetModelExperiment` selects an implementation by model name and experiment name, loads its
@@ -58,7 +58,7 @@ can be added to Runner implementations without changing the tensor-only Model bo
 ```python
 import torch
 
-from frontiersplit.models import selection as fs_selection
+from experiments import selection as fs_selection
 from frontiersplit.runners import local as fs_local
 
 
@@ -107,7 +107,7 @@ Local source changes replace relative imports, remove unused classification and 
 generated-file banners, add internal loading functions, remove public class exports, and add provenance headers.
 The local Mixtral causal-LM class has a distinct name and registers
 the upstream checkpoint conversion rules for that name. This enables loading older expert-weight layouts without
-changing the upstream reference class's registration. See [third-party notices](../../../../THIRD_PARTY_NOTICES.md).
+changing the upstream reference class's registration. See [third-party notices](../THIRD_PARTY_NOTICES.md).
 
 ## Validation
 

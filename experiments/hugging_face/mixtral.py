@@ -1,9 +1,9 @@
 import torch
+import transformers.models.mixtral.modeling_mixtral
 
-from transformers.models.mixtral import modeling_mixtral as _modeling_mixtral
+import experiments.hugging_face._transformers
 
 from frontiersplit.models import interface as fs_interface
-from frontiersplit.models.experiments.hugging_face import _transformers as fs_transformers
 
 
 def LoadModel(
@@ -14,8 +14,8 @@ def LoadModel(
     device: torch.device,
     attention: str
 ) -> fs_interface.Model:
-    return fs_transformers.LoadModel(
-        model_class=_modeling_mixtral.MixtralForCausalLM,
+    return experiments.hugging_face._transformers.LoadModel(
+        model_class=transformers.models.mixtral.modeling_mixtral.MixtralForCausalLM,
         checkpoint=checkpoint,
         revision=revision,
         dtype=dtype,

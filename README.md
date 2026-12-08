@@ -21,7 +21,7 @@
 * **[`docs/README.md`](docs/README.md)** — Documentation index.
 * **[`docs/architecture.md`](docs/architecture.md)** — Primary system architecture for high-bandwidth `TPU` / `HBM` `GPU` flow execution and Stage-1 correctness contracts.
 * **[`evals/README.md`](evals/README.md)** — Evaluation runner setup, configuration, and commands.
-* **[`frontiersplit/models/experiments/README.md`](frontiersplit/models/experiments/README.md)** — Hugging Face reference and local baseline model experiments.
+* **[`experiments/README.md`](experiments/README.md)** — Hugging Face reference and local baseline model experiments.
 * **[`docs/paper/frontiersplit_technical_paper_draft2.md`](docs/paper/frontiersplit_technical_paper_draft2.md)** — Analytical Roofline foundations, Online Softmax math, and prior intra-layer `Attn+KV` $\to$ `FFN` disaggregation modeling for lower-bandwidth hardware.
 * **[`AGENTS.md`](AGENTS.md)** & **[`style_guide.md`](style_guide.md)** — Workspace execution rules, architectural invariants, and Python 3.14 coding conventions.
 
