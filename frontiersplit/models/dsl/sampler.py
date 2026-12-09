@@ -15,16 +15,17 @@ from frontiersplit.models.dsl import term as fs_term
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class Sampler(fs_term.PipelineTerm):
     min_p: fs_term.Ref
-    seed: fs_term.Ref
     temperature: fs_term.Ref
     top_k: fs_term.Ref
     top_p: fs_term.Ref
-    rng: fs_term.PipelineTerm = dataclasses.field(default_factory=fs_rng.SplitMix64)
+    rng: fs_term.Term = dataclasses.field(default_factory=fs_rng.SplitMix64)
+    seed: fs_term.Ref | None = None
 
     def _Lower(self, *, graph: torch.fx.Graph, indices: tuple[int, ...], x: torch.fx.Node) -> torch.fx.Node:
         sel = fs_selector.GenerateInstance(indices=indices, selector=self.selector)
         min_p = self._ResolveRef(graph=graph, ref=self.min_p)
-        seed = self._ResolveRef(graph=graph, ref=self.seed)
+        if self.seed is not None:
+            self._ResolveRef(graph=graph, ref=self.seed)
         temperature = self._ResolveRef(graph=graph, ref=self.temperature)
         top_k = self._ResolveRef(graph=graph, ref=self.top_k)
         top_p = self._ResolveRef(graph=graph, ref=self.top_p)
@@ -86,7 +87,9 @@ class Sampler(fs_term.PipelineTerm):
         cdf = graph.call_function(torch.cumsum, args=(final_probs, -1))
         cdf_last = graph.call_function(torch.amax, args=(cdf,), kwargs={"dim": -1, "keepdim": True})
 
-        u_unit = self.rng.Lower(graph=graph, indices=indices, x=seed)
+        u_unit = self.rng.Lower(graph=graph)
+        if u_unit is None:
+            raise RuntimeError(f"{type(self.rng).__name__}.Lower returned None; expected a uniform tensor node.")
         u_2d = graph.call_function(torch.unsqueeze, args=(u_unit, -1))
         u_scaled = graph.call_function(operator.mul, args=(u_2d, cdf_last))
 

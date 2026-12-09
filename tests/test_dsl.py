@@ -15,6 +15,7 @@ from frontiersplit.models import bindings as fs_bindings
 from frontiersplit.models import dsl as fs_dsl
 from frontiersplit.models import selector as fs_selector
 from frontiersplit.models import spec as fs_spec
+from frontiersplit.models.dsl import rng as fs_rng
 
 
 def test_mistral_and_mixtral_models_construct_and_lower_with_selectors() -> None:
@@ -450,35 +451,6 @@ def test_numerical_parity_with_baseline_mistral_and_mixtral_and_hf_warpers() -> 
     assert torch.equal(root_moe.Model_outputs_y, ref_moe)
 
     # 3. Sampler warper support parity against HuggingFace Temperature -> TopK -> TopP -> MinP warpers.
-    sampler_model = fs_dsl.Model(
-        inputs={
-            "logits": fs_dsl.InputCausal(spec=fs_spec.BF16[1, vocab]),
-            "min_p": fs_dsl.InputParam(spec=fs_spec.FP32[1], default=0.0),
-            "seed": fs_dsl.InputParam(spec=fs_spec.INT64[1], default=None),
-            "temperature": fs_dsl.InputParam(spec=fs_spec.FP32[1], default=0.7),
-            "top_k": fs_dsl.InputParam(spec=fs_spec.INT32[1], default=5),
-            "top_p": fs_dsl.InputParam(spec=fs_spec.FP32[1], default=0.6),
-        },
-        pipeline=[
-            fs_dsl.Sampler(
-                src=fs_dsl.Ref(target="Model.inputs.logits"),
-                min_p=fs_dsl.Ref(target="Model.inputs.min_p"),
-                seed=fs_dsl.Ref(target="Model.inputs.seed"),
-                temperature=fs_dsl.Ref(target="Model.inputs.temperature"),
-                top_k=fs_dsl.Ref(target="Model.inputs.top_k"),
-                top_p=fs_dsl.Ref(target="Model.inputs.top_p"),
-            )
-        ],
-        outputs={"tokens": fs_dsl.Output(spec=fs_spec.INT64[1], src=fs_dsl.Ref(target="Model.Sampler"))},
-        bindings={},
-    )
-    g_samp = torch.fx.Graph()
-    sampler_model.Lower(graph=g_samp)
-    root_samp = torch.nn.Module()
-    root_samp.register_buffer("Model_Sampler_rng_step", torch.zeros((1,), dtype=torch.int64))
-    root_samp.register_buffer("Model_outputs_tokens", torch.full((1,), -1, dtype=torch.int64))
-    gm_samp = torch.fx.GraphModule(root_samp, g_samp)
-
     raw_logits = torch.randn((1, vocab), dtype=torch.bfloat16)
     dummy_ids = torch.zeros((1, 1), dtype=torch.int64)
     lp = transformers.generation.logits_process
@@ -489,23 +461,54 @@ def test_numerical_parity_with_baseline_mistral_and_mixtral_and_hf_warpers() -> 
     allowed_ids = set(torch.nonzero(torch.isfinite(hf_scores[0]), as_tuple=False).squeeze(-1).tolist())
     assert 1 <= len(allowed_ids) <= 5
 
-    drawn_ids: set[int] = set()
-    for _ in range(200):
-        assert (
-            gm_samp(
-                raw_logits,
-                torch.tensor([0.15], dtype=torch.float32),
-                torch.tensor([77], dtype=torch.int64),
-                torch.tensor([0.7], dtype=torch.float32),
-                torch.tensor([5], dtype=torch.int32),
-                torch.tensor([0.6], dtype=torch.float32),
-            )
-            is None
+    for rng_factory, seed_fn in (
+        (fs_dsl.SplitMix64, fs_rng.SeedSplitMix64),
+        (fs_dsl.Xoshiro128Plus, fs_rng.SeedXoshiro128Plus),
+    ):
+        sampler_model = fs_dsl.Model(
+            inputs={
+                "logits": fs_dsl.InputCausal(spec=fs_spec.BF16[1, vocab]),
+                "min_p": fs_dsl.InputParam(spec=fs_spec.FP32[1], default=0.0),
+                "temperature": fs_dsl.InputParam(spec=fs_spec.FP32[1], default=0.7),
+                "top_k": fs_dsl.InputParam(spec=fs_spec.INT32[1], default=5),
+                "top_p": fs_dsl.InputParam(spec=fs_spec.FP32[1], default=0.6),
+            },
+            pipeline=[
+                fs_dsl.Sampler(
+                    src=fs_dsl.Ref(target="Model.inputs.logits"),
+                    min_p=fs_dsl.Ref(target="Model.inputs.min_p"),
+                    temperature=fs_dsl.Ref(target="Model.inputs.temperature"),
+                    top_k=fs_dsl.Ref(target="Model.inputs.top_k"),
+                    top_p=fs_dsl.Ref(target="Model.inputs.top_p"),
+                    rng=rng_factory(),
+                )
+            ],
+            outputs={"tokens": fs_dsl.Output(spec=fs_spec.INT64[1], src=fs_dsl.Ref(target="Model.Sampler"))},
+            bindings={},
         )
-        tok = int(root_samp.Model_outputs_tokens.item())
-        assert tok in allowed_ids
-        drawn_ids.add(tok)
-    assert drawn_ids == allowed_ids
+        g_samp = torch.fx.Graph()
+        sampler_model.Lower(graph=g_samp)
+        root_samp = torch.nn.Module()
+        root_samp.register_buffer("Model_Sampler_rng_state", seed_fn(seed=77))
+        root_samp.register_buffer("Model_outputs_tokens", torch.full((1,), -1, dtype=torch.int64))
+        gm_samp = torch.fx.GraphModule(root_samp, g_samp)
+
+        drawn_ids: set[int] = set()
+        for _ in range(200):
+            assert (
+                gm_samp(
+                    raw_logits,
+                    torch.tensor([0.15], dtype=torch.float32),
+                    torch.tensor([0.7], dtype=torch.float32),
+                    torch.tensor([5], dtype=torch.int32),
+                    torch.tensor([0.6], dtype=torch.float32),
+                )
+                is None
+            )
+            tok = int(root_samp.Model_outputs_tokens.item())
+            assert tok in allowed_ids
+            drawn_ids.add(tok)
+        assert drawn_ids == allowed_ids
 
 
 def test_mini_mixtral_end_to_end_decode_and_sampler_determinism() -> None:
@@ -633,7 +636,7 @@ def test_mini_mixtral_end_to_end_decode_and_sampler_determinism() -> None:
             else:
                 root.register_buffer(attr_name, torch.randn(shape, generator=gen, dtype=torch.bfloat16) * 0.1)
 
-        root.register_buffer("Model_Sampler_rng_step", torch.zeros((1,), dtype=torch.int64))
+        root.register_buffer("Model_Sampler_rng_state", fs_rng.SeedSplitMix64(seed=42))
         root.register_buffer("Model_outputs_logits", torch.zeros((1, 16), dtype=torch.bfloat16))
         root.register_buffer("Model_outputs_tokens", torch.full((1,), -1, dtype=torch.int64))
         return root, torch.fx.GraphModule(root, graph)
@@ -660,12 +663,12 @@ def test_mini_mixtral_end_to_end_decode_and_sampler_determinism() -> None:
             assert logits.dtype == torch.bfloat16 and tuple(logits.shape) == (1, 16)
             assert bool(torch.isfinite(logits).all())
             assert 0 <= int(sampled.item()) < 16
-            assert int(root_cur.Model_Sampler_rng_step.item()) == step_idx
             assert int(root_cur.Model_Repeat_0_Residual_0_Attention_cache_pos.item()) == step_idx
             seq_cur.append(int(sampled.item()))
 
-    # Identical seed produces bit-identical multi-step token trajectories.
+    # Identical initial RNG state produces bit-identical multi-step token trajectories and final RNG state.
     assert seq_a == seq_b
+    assert torch.equal(root_a.Model_Sampler_rng_state, root_b.Model_Sampler_rng_state)
 
     # Greedy (temperature=0.0) selects exact argmax of Model_outputs_logits.
     assert (

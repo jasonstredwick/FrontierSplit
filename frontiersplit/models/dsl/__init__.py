@@ -28,3 +28,4 @@ Sampler = fs_sampler.Sampler
 SplitMix64 = fs_rng.SplitMix64
 SwiGLU = fs_primitives.SwiGLU
 Term = fs_term.Term
+Xoshiro128Plus = fs_rng.Xoshiro128Plus
