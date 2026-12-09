@@ -8,7 +8,10 @@ import operator
 import torch
 import torch.fx
 
-from frontiersplit.models import selector as fs_selector
+from collections.abc import Callable
+
+from frontiersplit.models import kv_attention as fs_kv_attention
+from frontiersplit.models import kv_cache as fs_kv_cache
 from frontiersplit.models import spec as fs_spec
 from frontiersplit.models import types as fs_types
 from frontiersplit.models.dsl import primitives as fs_primitives
@@ -25,6 +28,7 @@ class Attention(fs_term.PipelineTerm):
     k_proj: fs_primitives.Linear
     v_proj: fs_primitives.Linear
     o_proj: fs_primitives.Linear
+    kernel: fs_types.NotSelectable[Callable] = fs_kv_attention.AttendDecodeLoop
 
     def __post_init__(self) -> None:
         super().__post_init__()
@@ -49,9 +53,9 @@ class Attention(fs_term.PipelineTerm):
             )
 
     def _Lower(self, *, graph: torch.fx.Graph, indices: tuple[int, ...], x: torch.fx.Node) -> torch.fx.Node:
-        sel = fs_selector.GenerateInstance(indices=indices, selector=self.selector)
         in_dtype = self.q_proj.weight.dtype
         half = self.head_dim // 2
+        local_layer = indices[0] if indices else 0
 
         q_proj = self.q_proj.Lower(graph=graph, indices=indices, x=x)
         k_proj = self.k_proj.Lower(graph=graph, indices=indices, x=x)
@@ -61,14 +65,10 @@ class Attention(fs_term.PipelineTerm):
         k_heads = graph.call_function(torch.reshape, args=(k_proj, (1, self.num_kv_heads, self.head_dim)))
         v_heads = graph.call_function(torch.reshape, args=(v_proj, (1, self.num_kv_heads, self.head_dim)))
 
-        attr_prefix = self._Flatten(selector=sel)
-        k_cache = graph.get_attr(f"{attr_prefix}_k_cache")
-        v_cache = graph.get_attr(f"{attr_prefix}_v_cache")
-        cache_pos = graph.get_attr(f"{attr_prefix}_cache_pos")
-
-        new_pos = graph.call_function(torch.Tensor.add_, args=(cache_pos, 1))
-        pos_idx = graph.call_function(operator.sub, args=(new_pos, 1))
-        positions = graph.call_function(torch.Tensor.to, args=(pos_idx,), kwargs={"dtype": torch.float32})
+        kv_pool = graph.get_attr(fs_kv_cache.POOL_ATTR)
+        num_tokens = graph.get_attr(fs_kv_cache.NUM_TOKENS_ATTR)
+        page_ids = graph.get_attr(fs_kv_cache.PAGE_IDS_ATTR)
+        positions = graph.call_function(torch.Tensor.to, args=(num_tokens,), kwargs={"dtype": torch.float32})
 
         first_row = graph.call_function(torch.select, args=(q_proj, 0, 0))
         half_slice = graph.call_function(torch.narrow, args=(first_row, 0, 0, half))
@@ -102,26 +102,18 @@ class Attention(fs_term.PipelineTerm):
         k_sin = graph.call_function(operator.mul, args=(k_rot_half, sin))
         k_rot = graph.call_function(operator.add, args=(k_cos, k_sin))
 
-        k_updated = graph.call_function(torch.Tensor.index_copy_, args=(k_cache, 0, pos_idx, k_rot))
-        v_updated = graph.call_function(torch.Tensor.index_copy_, args=(v_cache, 0, pos_idx, v_heads))
-
-        cache_slice = graph.call_function(torch.select, args=(k_updated, 2, 0))
-        cache_col = graph.call_function(torch.select, args=(cache_slice, 1, 0))
-        ones_c = graph.call_function(torch.ones_like, args=(cache_col,), kwargs={"dtype": torch.int64})
-        cum_c = graph.call_function(torch.cumsum, args=(ones_c, 0))
-        cache_idx = graph.call_function(operator.sub, args=(cum_c, 1))
-        unwritten = graph.call_function(torch.gt, args=(cache_idx, pos_idx))
-
-        groups = self.num_q_heads // self.num_kv_heads
-        q_grouped = graph.call_function(torch.reshape, args=(q_rot, (self.num_kv_heads, groups, self.head_dim)))
-        k_t = graph.call_function(torch.permute, args=(k_updated, (1, 2, 0)))
-        v_t = graph.call_function(torch.transpose, args=(v_updated, 0, 1))
-        raw_scores = graph.call_function(torch.matmul, args=(q_grouped, k_t))
-        scores = graph.call_function(operator.mul, args=(raw_scores, 1.0 / math.sqrt(self.head_dim)))
-        scores_fp32 = graph.call_function(torch.Tensor.to, args=(scores,), kwargs={"dtype": torch.float32})
-        masked_scores = graph.call_function(torch.masked_fill, args=(scores_fp32, unwritten, float("-inf")))
-        probs_fp32 = graph.call_function(torch.nn.functional.softmax, args=(masked_scores,), kwargs={"dim": -1})
-        probs = graph.call_function(torch.Tensor.to, args=(probs_fp32,), kwargs={"dtype": in_dtype})
-        attn_out = graph.call_function(torch.matmul, args=(probs, v_t))
+        attn_out = graph.call_function(
+            self.kernel,
+            kwargs={
+                "k_new": k_rot,
+                "kv_pool": kv_pool,
+                "local_layer": local_layer,
+                "num_tokens": num_tokens,
+                "page_ids": page_ids,
+                "q": q_rot,
+                "scaling": 1.0 / math.sqrt(self.head_dim),
+                "v_new": v_heads,
+            },
+        )
         attn_flat = graph.call_function(torch.reshape, args=(attn_out, (1, self.num_q_heads * self.head_dim)))
         return self.o_proj.Lower(graph=graph, indices=indices, x=attn_flat)

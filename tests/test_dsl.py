@@ -13,8 +13,13 @@ from experiments.wave_v1 import mistral as fs_mistral
 from experiments.wave_v1 import mixtral as fs_mixtral
 from frontiersplit.models import bindings as fs_bindings
 from frontiersplit.models import dsl as fs_dsl
+from frontiersplit.models import kv_attention as fs_kv_attention
+from frontiersplit.models import kv_cache as fs_kv_cache
+from frontiersplit.models import kv_cache_spec as fs_kv_cache_spec
 from frontiersplit.models import selector as fs_selector
 from frontiersplit.models import spec as fs_spec
+from frontiersplit.models import torch_pool as fs_torch_pool
+from frontiersplit.models import torch_shaper as fs_torch_shaper
 from frontiersplit.models.dsl import rng as fs_rng
 
 
@@ -388,20 +393,40 @@ def test_numerical_parity_with_baseline_mistral_and_mixtral_and_hf_warpers() -> 
             flat_name = concrete_lhs.replace(".", "_").replace("[", "_").replace("]", "")
             root_dense.register_buffer(flat_name, state_dense[binding.key.format(0)].clone())
 
-    attn_prefix = "Model_Repeat_0_Residual_0_Attention"
-    root_dense.register_buffer(f"{attn_prefix}_k_cache", torch.zeros((16, num_kv, head_dim), dtype=torch.bfloat16))
-    root_dense.register_buffer(f"{attn_prefix}_v_cache", torch.zeros((16, num_kv, head_dim), dtype=torch.bfloat16))
-    root_dense.register_buffer(f"{attn_prefix}_cache_pos", torch.zeros((1,), dtype=torch.int64))
+    kv_spec_dense = fs_kv_cache_spec.KVCacheSpec(
+        dtype=torch.bfloat16,
+        head_dim=head_dim,
+        num_kv_heads=num_kv,
+        num_layers=1,
+    )
+    pool_dense = fs_torch_pool.TorchPool(
+        device=torch.device("cpu"),
+        page_bytes=kv_spec_dense.bytes_per_chunk,
+        total_bytes=kv_spec_dense.bytes_per_chunk * 2,
+    )
+    shaper_dense = fs_torch_shaper.TorchShaper(
+        device=torch.device("cpu"),
+        dtype=torch.int32,
+        fill_value=fs_kv_cache.UNUSED_PAGE_ID,
+        initial_shape=(fs_kv_cache.DEFAULT_INITIAL_PAGES,),
+    )
+    cache_dense = fs_kv_cache.KVCache(pool=pool_dense, shaper=shaper_dense, spec=kv_spec_dense, total_tokens=0)
+
+    root_dense.register_buffer(fs_kv_cache.POOL_ATTR, pool_dense.pool)
+    root_dense.register_buffer(fs_kv_cache.NUM_TOKENS_ATTR, cache_dense.metadata.num_tokens)
+    root_dense.register_buffer(fs_kv_cache.PAGE_IDS_ATTR, cache_dense.metadata.page_ids)
     root_dense.register_buffer("Model_outputs_logits", torch.zeros((1, vocab), dtype=torch.bfloat16))
 
     gm_dense = torch.fx.GraphModule(root_dense, g_dense)
     past_kv = transformers.DynamicCache(config=mistral_cfg)
     for step_idx, tok_id in enumerate((3, 11, 27, 5), start=1):
         assert gm_dense(torch.tensor([tok_id], dtype=torch.int64)) is None
+        cache_dense.Advance()
         with torch.no_grad():
             ref_out = base_dense(input_ids=torch.tensor([[tok_id]], dtype=torch.int64), past_key_values=past_kv)
         torch.testing.assert_close(root_dense.Model_outputs_logits, ref_out.logits[:, 0, :], atol=1e-2, rtol=1e-2)
-        assert int(getattr(root_dense, f"{attn_prefix}_cache_pos").item()) == step_idx
+        assert cache_dense.total_tokens == step_idx
+        assert int(gm_dense.kv_cache_num_tokens.item()) == step_idx
 
     # 2. Exact 0.0 diff parity on Mixtral MoE FP32 weighted expert reduction against baseline/mixtral.py.
     dsl_moe_model = fs_dsl.Model(
@@ -512,7 +537,7 @@ def test_numerical_parity_with_baseline_mistral_and_mixtral_and_hf_warpers() -> 
 
 
 def test_mini_mixtral_end_to_end_decode_and_sampler_determinism() -> None:
-    def BuildMiniMixtral() -> tuple[torch.nn.Module, torch.fx.GraphModule]:
+    def BuildMiniMixtral() -> tuple[torch.nn.Module, torch.fx.GraphModule, fs_kv_cache.KVCache]:
         model = fs_dsl.Model(
             inputs={
                 "tokens": fs_dsl.InputCausal(spec=fs_spec.INT64[1]),
@@ -617,9 +642,6 @@ def test_mini_mixtral_end_to_end_decode_and_sampler_determinism() -> None:
             weight_shapes[f"{p_attn}_Attention_k_proj_weight"] = (4, 8)
             weight_shapes[f"{p_attn}_Attention_v_proj_weight"] = (4, 8)
             weight_shapes[f"{p_attn}_Attention_o_proj_weight"] = (8, 8)
-            root.register_buffer(f"{p_attn}_Attention_k_cache", torch.zeros((16, 1, 4), dtype=torch.bfloat16))
-            root.register_buffer(f"{p_attn}_Attention_v_cache", torch.zeros((16, 1, 4), dtype=torch.bfloat16))
-            root.register_buffer(f"{p_attn}_Attention_cache_pos", torch.zeros((1,), dtype=torch.int64))
 
             p_moe = f"Model_Repeat_{layer_idx}_Residual_1"
             weight_shapes[f"{p_moe}_RMSNorm_weight"] = (8,)
@@ -636,18 +658,38 @@ def test_mini_mixtral_end_to_end_decode_and_sampler_determinism() -> None:
             else:
                 root.register_buffer(attr_name, torch.randn(shape, generator=gen, dtype=torch.bfloat16) * 0.1)
 
+        kv_spec = fs_kv_cache_spec.KVCacheSpec(dtype=torch.bfloat16, head_dim=4, num_kv_heads=1, num_layers=2)
+        pool = fs_torch_pool.TorchPool(
+            device=torch.device("cpu"),
+            page_bytes=kv_spec.bytes_per_chunk,
+            total_bytes=kv_spec.bytes_per_chunk * 2,
+        )
+        shaper = fs_torch_shaper.TorchShaper(
+            device=torch.device("cpu"),
+            dtype=torch.int32,
+            fill_value=fs_kv_cache.UNUSED_PAGE_ID,
+            initial_shape=(fs_kv_cache.DEFAULT_INITIAL_PAGES,),
+        )
+        cache = fs_kv_cache.KVCache(pool=pool, shaper=shaper, spec=kv_spec, total_tokens=0)
+
+        root.register_buffer(fs_kv_cache.POOL_ATTR, pool.pool)
+        root.register_buffer(fs_kv_cache.NUM_TOKENS_ATTR, cache.metadata.num_tokens)
+        root.register_buffer(fs_kv_cache.PAGE_IDS_ATTR, cache.metadata.page_ids)
         root.register_buffer("Model_Sampler_rng_state", fs_rng.SeedSplitMix64(seed=42))
         root.register_buffer("Model_outputs_logits", torch.zeros((1, 16), dtype=torch.bfloat16))
         root.register_buffer("Model_outputs_tokens", torch.full((1,), -1, dtype=torch.int64))
-        return root, torch.fx.GraphModule(root, graph)
+        return root, torch.fx.GraphModule(root, graph), cache
 
-    root_a, gm_a = BuildMiniMixtral()
-    root_b, gm_b = BuildMiniMixtral()
+    root_a, gm_a, cache_a = BuildMiniMixtral()
+    root_b, gm_b, cache_b = BuildMiniMixtral()
 
     seq_a: list[int] = []
     seq_b: list[int] = []
     for step_idx, tok in enumerate((1, 5, 9, 2), start=1):
-        for root_cur, gm_cur, seq_cur in ((root_a, gm_a, seq_a), (root_b, gm_b, seq_b)):
+        for root_cur, gm_cur, cache_cur, seq_cur in (
+            (root_a, gm_a, cache_a, seq_a),
+            (root_b, gm_b, cache_b, seq_b),
+        ):
             ret = gm_cur(
                 torch.tensor([tok], dtype=torch.int64),
                 torch.tensor([0.05], dtype=torch.float32),
@@ -657,13 +699,14 @@ def test_mini_mixtral_end_to_end_decode_and_sampler_determinism() -> None:
                 torch.tensor([0.9], dtype=torch.float32),
             )
             assert ret is None
+            cache_cur.Advance()
             sampled = root_cur.Model_outputs_tokens
             logits = root_cur.Model_outputs_logits
             assert sampled.dtype == torch.int64 and tuple(sampled.shape) == (1,)
             assert logits.dtype == torch.bfloat16 and tuple(logits.shape) == (1, 16)
             assert bool(torch.isfinite(logits).all())
             assert 0 <= int(sampled.item()) < 16
-            assert int(root_cur.Model_Repeat_0_Residual_0_Attention_cache_pos.item()) == step_idx
+            assert int(gm_cur.kv_cache_num_tokens.item()) == step_idx
             seq_cur.append(int(sampled.item()))
 
     # Identical initial RNG state produces bit-identical multi-step token trajectories and final RNG state.
@@ -684,3 +727,167 @@ def test_mini_mixtral_end_to_end_decode_and_sampler_determinism() -> None:
     )
     expected_greedy = int(torch.argmax(root_a.Model_outputs_logits.to(dtype=torch.float32), dim=-1).item())
     assert int(root_a.Model_outputs_tokens.item()) == expected_greedy
+
+
+def test_attention_multi_page_growth_and_custom_kernel() -> None:
+    torch.manual_seed(7)
+    hidden = 16
+    inter = 32
+    vocab = 32
+    num_q = 4
+    num_kv = 2
+    head_dim = 4
+    num_layers = 2
+    page_size = fs_kv_cache_spec.MIN_PAGE_SIZE
+
+    mistral_cfg = transformers.MistralConfig(
+        hidden_size=hidden,
+        intermediate_size=inter,
+        num_hidden_layers=num_layers,
+        num_attention_heads=num_q,
+        num_key_value_heads=num_kv,
+        head_dim=head_dim,
+        vocab_size=vocab,
+        max_position_embeddings=512,
+        rms_norm_eps=1e-5,
+        rope_parameters={"rope_type": "default", "rope_theta": 10000.0},
+    )
+    base_dense = fs_base_mistral.CausalLM(config=mistral_cfg).to(dtype=torch.bfloat16).eval()
+    with torch.no_grad():
+        for param in base_dense.parameters():
+            param.normal_(mean=0.0, std=0.05)
+
+    def SmallPageKernel(
+        *,
+        k_new: torch.Tensor,
+        kv_pool: torch.Tensor,
+        local_layer: int,
+        num_tokens: torch.Tensor,
+        page_ids: torch.Tensor,
+        q: torch.Tensor,
+        scaling: float,
+        v_new: torch.Tensor,
+    ) -> torch.Tensor:
+        return fs_kv_attention.AttendDecodeLoop(
+            k_new=k_new,
+            kv_pool=kv_pool,
+            local_layer=local_layer,
+            num_tokens=num_tokens,
+            page_ids=page_ids,
+            page_size=page_size,
+            q=q,
+            scaling=scaling,
+            v_new=v_new,
+        )
+
+    dsl_model = fs_dsl.Model(
+        inputs={"tokens": fs_dsl.InputCausal(spec=fs_spec.INT64[1])},
+        pipeline=[
+            fs_dsl.Embedding(src=fs_dsl.Ref(target="Model.inputs.tokens"), weight=fs_spec.BF16[vocab, hidden]),
+            fs_dsl.Repeat(
+                count=num_layers,
+                body=[
+                    fs_dsl.Residual(
+                        steps=[
+                            fs_dsl.RMSNorm(eps=1e-5, weight=fs_spec.BF16[hidden]),
+                            fs_dsl.Attention(
+                                head_dim=head_dim,
+                                num_q_heads=num_q,
+                                num_kv_heads=num_kv,
+                                rope_theta=10000.0,
+                                q_proj=fs_dsl.Linear(weight=fs_spec.BF16[num_q * head_dim, hidden]),
+                                k_proj=fs_dsl.Linear(weight=fs_spec.BF16[num_kv * head_dim, hidden]),
+                                v_proj=fs_dsl.Linear(weight=fs_spec.BF16[num_kv * head_dim, hidden]),
+                                o_proj=fs_dsl.Linear(weight=fs_spec.BF16[hidden, num_q * head_dim]),
+                                kernel=SmallPageKernel,
+                            ),
+                        ]
+                    ),
+                    fs_dsl.Residual(
+                        steps=[
+                            fs_dsl.RMSNorm(eps=1e-5, weight=fs_spec.BF16[hidden]),
+                            fs_dsl.SwiGLU(
+                                gate_proj=fs_dsl.Linear(weight=fs_spec.BF16[inter, hidden]),
+                                up_proj=fs_dsl.Linear(weight=fs_spec.BF16[inter, hidden]),
+                                down_proj=fs_dsl.Linear(weight=fs_spec.BF16[hidden, inter]),
+                            ),
+                        ]
+                    ),
+                ],
+            ),
+            fs_dsl.RMSNorm(eps=1e-5, weight=fs_spec.BF16[hidden]),
+            fs_dsl.Linear(weight=fs_spec.BF16[vocab, hidden]),
+        ],
+        outputs={"logits": fs_dsl.Output(spec=fs_spec.BF16[1, vocab], src=fs_dsl.Ref(target="Model.Linear"))},
+        bindings={
+            "Model.Embedding.weight": fs_bindings.HF(key="model.embed_tokens.weight"),
+            "Model.Repeat[*].Residual[0].RMSNorm.weight": fs_bindings.HF(key="model.layers.{0}.input_layernorm.weight"),
+            "Model.Repeat[*].Residual[0].Attention.q_proj.weight": fs_bindings.HF(key="model.layers.{0}.self_attn.q_proj.weight"),
+            "Model.Repeat[*].Residual[0].Attention.k_proj.weight": fs_bindings.HF(key="model.layers.{0}.self_attn.k_proj.weight"),
+            "Model.Repeat[*].Residual[0].Attention.v_proj.weight": fs_bindings.HF(key="model.layers.{0}.self_attn.v_proj.weight"),
+            "Model.Repeat[*].Residual[0].Attention.o_proj.weight": fs_bindings.HF(key="model.layers.{0}.self_attn.o_proj.weight"),
+            "Model.Repeat[*].Residual[1].RMSNorm.weight": fs_bindings.HF(key="model.layers.{0}.post_attention_layernorm.weight"),
+            "Model.Repeat[*].Residual[1].SwiGLU.gate_proj.weight": fs_bindings.HF(key="model.layers.{0}.mlp.gate_proj.weight"),
+            "Model.Repeat[*].Residual[1].SwiGLU.up_proj.weight": fs_bindings.HF(key="model.layers.{0}.mlp.up_proj.weight"),
+            "Model.Repeat[*].Residual[1].SwiGLU.down_proj.weight": fs_bindings.HF(key="model.layers.{0}.mlp.down_proj.weight"),
+            "Model.RMSNorm.weight": fs_bindings.HF(key="model.norm.weight"),
+            "Model.Linear.weight": fs_bindings.HF(key="lm_head.weight"),
+        },
+    )
+
+    graph = torch.fx.Graph()
+    dsl_model.Lower(graph=graph)
+    root = torch.nn.Module()
+    state_dict = base_dense.state_dict()
+    for lhs, binding in dsl_model.bindings.items():
+        assert isinstance(binding, fs_bindings.HF)
+        if binding.arity == 0:
+            flat_name = lhs.replace(".", "_").replace("[", "_").replace("]", "")
+            root.register_buffer(flat_name, state_dict[binding.key].clone())
+        else:
+            for layer_idx in range(num_layers):
+                concrete_lhs = lhs.replace("[*]", f"[{layer_idx}]")
+                flat_name = concrete_lhs.replace(".", "_").replace("[", "_").replace("]", "")
+                root.register_buffer(flat_name, state_dict[binding.key.format(layer_idx)].clone())
+
+    kv_spec = fs_kv_cache_spec.KVCacheSpec(
+        dtype=torch.bfloat16,
+        head_dim=head_dim,
+        num_kv_heads=num_kv,
+        num_layers=num_layers,
+        page_size=page_size,
+    )
+    pool = fs_torch_pool.TorchPool(
+        device=torch.device("cpu"),
+        page_bytes=kv_spec.bytes_per_chunk,
+        total_bytes=kv_spec.bytes_per_chunk * 4,
+    )
+    shaper = fs_torch_shaper.TorchShaper(
+        device=torch.device("cpu"),
+        dtype=torch.int32,
+        fill_value=fs_kv_cache.UNUSED_PAGE_ID,
+        initial_shape=(2,),
+    )
+    cache = fs_kv_cache.KVCache(pool=pool, shaper=shaper, spec=kv_spec, total_tokens=0)
+
+    root.register_buffer(fs_kv_cache.POOL_ATTR, pool.pool)
+    root.register_buffer(fs_kv_cache.NUM_TOKENS_ATTR, cache.metadata.num_tokens)
+    root.register_buffer(fs_kv_cache.PAGE_IDS_ATTR, cache.metadata.page_ids)
+    root.register_buffer("Model_outputs_logits", torch.zeros((1, vocab), dtype=torch.bfloat16))
+    gm = torch.fx.GraphModule(root, graph)
+
+    past_kv = transformers.DynamicCache(config=mistral_cfg)
+    tok_stream = torch.randint(0, vocab, (270,), dtype=torch.int64)
+    for step_idx, tok_tensor in enumerate(tok_stream, start=1):
+        gm.kv_cache_page_ids = cache.metadata.page_ids
+        assert gm(tok_tensor.reshape((1,))) is None
+        cache.Advance()
+        with torch.no_grad():
+            ref_out = base_dense(input_ids=tok_tensor.reshape((1, 1)), past_key_values=past_kv)
+        torch.testing.assert_close(root.Model_outputs_logits, ref_out.logits[:, 0, :], atol=2e-2, rtol=2e-2)
+        assert cache.total_tokens == step_idx
+
+    # 270 tokens across 128-token pages spans 3 allocated pages and forces TorchShaper doubling (2 -> 4).
+    assert cache.num_pages == 3
+    assert shaper.size == 4
+    assert pool.num_free_pages == 1

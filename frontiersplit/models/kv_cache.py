@@ -1,21 +1,19 @@
 import torch
 
-from experiments.wave_v1 import kv_cache_spec as fs_kv_cache_spec
+from frontiersplit.models import kv_cache_spec as fs_kv_cache_spec
 from frontiersplit.models import torch_pool as fs_torch_pool
 from frontiersplit.models import torch_shaper as fs_torch_shaper
 
 
 DEFAULT_INITIAL_PAGES = 64
+NUM_TOKENS_ATTR = "kv_cache_num_tokens"
+PAGE_IDS_ATTR = "kv_cache_page_ids"
+POOL_ATTR = "kv_cache_pool"
 UNUSED_PAGE_ID = -1
 
 
 class KVCacheMetadata:
-    def __init__(
-        self,
-        *,
-        num_tokens: torch.Tensor,
-        page_ids: fs_torch_shaper.ShapedTensor,
-    ) -> None:
+    def __init__(self, *, num_tokens: torch.Tensor, page_ids: fs_torch_shaper.ShapedTensor) -> None:
         self._num_tokens = num_tokens
         self._page_ids = page_ids
 
@@ -105,26 +103,14 @@ class KVCache:
         self._total_tokens = next_total_tokens
         self._metadata.num_tokens.fill_(next_total_tokens)
 
-    def ReadLayerChunk(
-        self,
-        *,
-        buffer_in: bytearray | memoryview,
-        chunk_idx: int,
-        layer_idx: int,
-    ) -> None:
+    def ReadLayerChunk(self, *, buffer_in: bytearray | memoryview, chunk_idx: int, layer_idx: int) -> None:
         layer_bytes = self._spec.bytes_per_layer_chunk
         layer_raw = self._pool.pool[self._page_ids[chunk_idx]].view(self._spec.num_layers, layer_bytes)[
             layer_idx - self._spec.start_layer
         ]
         torch.frombuffer(buffer_in, dtype=torch.uint8).view(layer_bytes).copy_(layer_raw)
 
-    def WriteLayerChunk(
-        self,
-        *,
-        buffer_out: bytearray | memoryview,
-        chunk_idx: int,
-        layer_idx: int,
-    ) -> None:
+    def WriteLayerChunk(self, *, buffer_out: bytearray | memoryview, chunk_idx: int, layer_idx: int) -> None:
         layer_bytes = self._spec.bytes_per_layer_chunk
         layer_raw = self._pool.pool[self._page_ids[chunk_idx]].view(self._spec.num_layers, layer_bytes)[
             layer_idx - self._spec.start_layer
