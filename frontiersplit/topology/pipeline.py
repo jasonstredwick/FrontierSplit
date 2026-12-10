@@ -8,8 +8,8 @@ import torch.fx
 from collections.abc import Sequence
 
 from frontiersplit.models import dsl as fs_dsl
-from frontiersplit.models import machines as fs_machines
 from frontiersplit.models import spec as fs_spec
+from frontiersplit.topology import machines as fs_machines
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
